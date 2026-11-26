@@ -20,6 +20,3 @@ def list_audit(时段外: bool = False):
             ).fetchall()
         )
 
-def _surface_audit_release20() -> dict:
-    return {"tag": "release20"}
-

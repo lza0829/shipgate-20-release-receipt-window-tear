@@ -2,7 +2,7 @@ from __future__ import annotations
 import sqlite3
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
-from app.db import db, row_to_dict
+from app.db import db, row_to_dict, rows_to_list
 from app.services.common import (
     audit,
     env_by_code,
@@ -55,6 +55,28 @@ def _window_verdict(conn, to_env) -> bool:
     """告警臂唯一闸规：窗开=时段内；窗关=时段外，仍可放行，但必须留痕。
     全站不存在硬拒分支，也没有可切换该行为的开关。"""
     return release_window_open(conn, to_env["id"])
+
+
+@router.get("/放行事件")
+def list_promote_events():
+    """放行事件列表：与窗册开放灯、对账放行桶水位各自独立可复检的第三投影。"""
+    with db() as conn:
+        return rows_to_list(
+            conn.execute(
+                """
+                SELECT pe.id AS 编号, pe.release_id AS 发版单编号, r.serial AS 发版单号,
+                       a.name AS 应用,
+                       fe.code AS 从环境, te.code AS 到环境, pe.decision AS 决定,
+                       (1 - pe.in_window) AS 时段外, pe.created_at AS 时间, pe.note AS 备注
+                FROM promote_events pe
+                JOIN releases r ON r.id = pe.release_id
+                JOIN apps a ON a.id = r.app_id
+                LEFT JOIN environments fe ON fe.id = pe.from_env_id
+                JOIN environments te ON te.id = pe.to_env_id
+                ORDER BY pe.id DESC LIMIT 200
+                """
+            ).fetchall()
+        )
 
 
 @router.get("/发版单/{release_id}/放行预判")

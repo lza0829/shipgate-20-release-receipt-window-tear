@@ -24,7 +24,7 @@ def list_settings():
 def upsert_setting(body: SettingIn):
     if not body.键:
         raise HTTPException(400, "键不能为空")
-    with db() as conn:
+    with db(write=True) as conn:
         conn.execute(
             """
             INSERT INTO settings(key, value) VALUES (?, ?)

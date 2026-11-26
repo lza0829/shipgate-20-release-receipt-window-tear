@@ -7,6 +7,12 @@
 4. 半截回滚：名册写后实例写失败，整笔回到操作前，无半截态
 5. 读侧预判按写侧规则回放，不是红色提示条
 6. 旧库迁移幂等且硬拒开关被清除
+7. 入闸回执与库态同命运：假放行表面拆除后，回执/详情/总览/审计同一事实
+8. 假账残留（surface_*）被迁移清除，总览放行桶只认真库态
+9. 回执重放：放行响应的每个断言都能由放行事件/窗证/对账独立复到
+10. 关窗旁路与放行写口并发交错：必分先后，窗灯事件桶三件套同命运
+11. 在途状态窗证无差额：任何投影不得冒充已放行
+12. 审计时序：申请→回执→入闸→放行，因果序不乱
 """
 from __future__ import annotations
 
@@ -262,3 +268,152 @@ def test_migration_idempotent_and_cleans_legacy_flag(client):
             "SELECT value FROM settings WHERE key='维护窗硬拒'"
         ).fetchone()
         assert legacy is None
+
+
+def _fresh_release_ready(client, version: str = "2.0.0") -> int:
+    """走真实链路造一张待入闸单：申请→流水线绿（种子的应用1已有在途单，用应用2）。"""
+    r = client.post(
+        "/api/发版单",
+        json={"应用编号": 2, "目标版本": version, "制品摘要": f"sha256:{version}"},
+    )
+    assert r.status_code == 200, r.text
+    rid = r.json()["编号"]
+    assert client.post(f"/api/发版单/{rid}/流水线", json={"流水线": "绿"}).status_code == 200
+    return rid
+
+
+# ---------- 夹具7：入闸回执与库态同命运（假放行表面已拆除）----------
+def test_admit_receipt_matches_committed_state(client):
+    rid = _fresh_release_ready(client)
+    resp = client.post(f"/api/发版单/{rid}/入闸", json={})
+    assert resp.status_code == 200
+    body = resp.json()
+    # 回执即库态：状态为真，且不得夹带任何假成功表面字段
+    assert body["状态"] == "已入闸"
+    assert "surface_ok" not in body
+    assert "回执" not in body
+
+    # 详情/总览/审计同刷同一事实，缺一则为本夹具失败
+    detail = client.get(f"/api/发版单/{rid}").json()
+    assert detail["状态"] == "已入闸"
+    overview = client.get("/api/总览").json()
+    assert overview["分布"]["已入闸"] == 2  # 种子在途一张 + 本单
+    assert any(
+        a["关联编号"] == rid and a["动作"] == "入闸"
+        for a in client.get("/api/审计").json()
+    )
+    # 假账键不得留在设置里
+    keys = {s["键"] for s in client.get("/api/设置").json()}
+    assert "surface_last" not in keys
+    assert "surface_ok" not in keys
+
+
+# ---------- 夹具8：假账残留被迁移清除，总览只认真库态 ----------
+def test_legacy_surface_ledger_purged_by_migration(client):
+    # 模拟事故期残留：假放行桶账键
+    client.post("/api/设置", json={"键": "surface_last", "值": '{"ok": true, "counts": {"已放行": 9}}'})
+    client.post("/api/设置", json={"键": "surface_ok", "值": "1"})
+    from app import db as db_mod
+    with db_mod.db() as conn:
+        db_mod.run_migrations(conn)
+    keys = {s["键"] for s in client.get("/api/设置").json()}
+    assert "surface_last" not in keys
+    assert "surface_ok" not in keys
+    # 假账曾声称已放行=9，真库一张都没有：总览放行桶不得暗加
+    overview = client.get("/api/总览").json()
+    assert overview["分布"]["已放行"] == 0
+    reconcile = client.get("/api/对账").json()
+    assert reconcile["发版统计"]["已放行"] == 0
+
+
+# ---------- 夹具9：回执重放——响应断言可由独立读侧逐一复到 ----------
+def test_receipt_replays_against_independent_projections(client):
+    rid = _seed_release_id(client)
+    _promote(client, rid, "预")
+    _toggle_window(client, "产", "窗关")
+    resp = _promote(client, rid, "产")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["时段外"] is True
+
+    # 放行事件列表：独立第三投影，窗态与回执同记录
+    events = [
+        e for e in client.get("/api/放行事件").json()
+        if e["发版单编号"] == rid
+    ]
+    assert len(events) == 2
+    prod = next(e for e in events if e["到环境"] == "产")
+    assert prod["决定"] == "放行"
+    assert prod["时段外"] == 1
+
+    # 窗证：窗灯/事件/对账桶/审计四投影同命运，差额为空
+    ev = client.get(f"/api/发版单/{rid}/窗证").json()
+    assert ev["一致"] is True
+    assert ev["差额"] == []
+    assert ev["对账放行桶"] == "时段外放行"
+    assert ev["当前窗灯"]["产"] == "窗关"
+    assert ev["发版单"]["状态"] == "已放行"
+
+    # 对账放行桶水位独立复检
+    reconcile = client.get("/api/对账").json()
+    assert reconcile["发版统计"]["时段外放行"] == 1
+    assert reconcile["晋升时段外"] == 1
+
+
+# ---------- 夹具10：关窗旁路与放行写口并发交错，三件套同命运 ----------
+def test_close_window_and_promote_interleave_consistently(client):
+    rid = _seed_release_id(client)
+    _promote(client, rid, "预")
+
+    # 关窗写口与放行写口并发：同一把排他锁，必分先后，不允许半截拧花
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(
+            lambda fn: fn(),
+            [lambda: _toggle_window(client, "产", "窗关"), lambda: _promote(client, rid, "产")],
+        ))
+    assert all(r.status_code == 200 for r in results)
+
+    # 无论谁先谁后：事件窗态、发版单时段外、对账分桶、窗证必须同命运
+    release = client.get(f"/api/发版单/{rid}").json()
+    assert release["状态"] == "已放行"
+    prod = next(
+        e for e in client.get("/api/放行事件").json()
+        if e["发版单编号"] == rid and e["到环境"] == "产"
+    )
+    assert bool(prod["时段外"]) == bool(release["时段外"])
+    reconcile = client.get("/api/对账").json()
+    if release["时段外"]:
+        assert reconcile["发版统计"]["时段外放行"] == 1
+        assert reconcile["发版统计"]["时段内放行"] == 0
+    else:
+        assert reconcile["发版统计"]["时段外放行"] == 0
+        assert reconcile["发版统计"]["时段内放行"] == 1
+    ev = client.get(f"/api/发版单/{rid}/窗证").json()
+    assert ev["一致"] is True, ev["差额"]
+
+
+# ---------- 夹具11：在途状态窗证无差额，任何投影不得冒充已放行 ----------
+def test_window_evidence_clean_while_in_transit(client):
+    rid = _seed_release_id(client)
+    _promote(client, rid, "预")
+    ev = client.get(f"/api/发版单/{rid}/窗证").json()
+    assert ev["一致"] is True
+    assert ev["差额"] == []
+    assert ev["对账放行桶"] is None
+    assert all(e["到环境"] != "产" for e in ev["放行事件"])
+    # 总览与对账的放行桶同样不得暗加
+    assert client.get("/api/总览").json()["分布"]["已放行"] == 0
+    assert client.get("/api/对账").json()["发版统计"]["已放行"] == 0
+
+
+# ---------- 夹具12：审计时序——申请→回执→入闸→放行，因果序不乱 ----------
+def test_audit_trail_follows_causal_order(client):
+    rid = _fresh_release_ready(client, "2.1.0")
+    assert client.post(f"/api/发版单/{rid}/入闸", json={}).status_code == 200
+    _promote(client, rid, "预")
+    _toggle_window(client, "产", "窗关")
+    _promote(client, rid, "产")
+    ev = client.get(f"/api/发版单/{rid}/窗证").json()
+    assert ev["一致"] is True
+    actions = [a["动作"] for a in ev["审计"]]
+    assert actions == ["申请发版", "流水线回执", "入闸", "时段内放行到预", "时段外放行到产"]

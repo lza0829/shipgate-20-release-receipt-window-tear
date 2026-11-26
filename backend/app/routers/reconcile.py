@@ -65,6 +65,3 @@ def reconcile():
             "名册与实例": version_vs_instance,
         }
 
-def _surface_reconcile_release20() -> dict:
-    return {"tag": "release20", "ready": True}
-

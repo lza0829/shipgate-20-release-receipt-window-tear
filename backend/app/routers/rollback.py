@@ -21,7 +21,8 @@ class RollbackIn(BaseModel):
 
 @router.post("/发版单/{release_id}/回滚")
 def rollback(release_id: int, body: RollbackIn):
-    with db() as conn:
+    # 排他写事务：回滚窗判定与回滚写入同锁，关窗旁路交错时拿锁后重读窗态
+    with db(write=True) as conn:
         r = conn.execute("SELECT * FROM releases WHERE id=?", (release_id,)).fetchone()
         if not r:
             raise HTTPException(404, "发版单不存在")

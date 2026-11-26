@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react'
 import { api } from '../api'
 import { OowBadge } from '../components/Badge'
 
-const surface_panel = true
 export default function Overview() {
   const [data, setData] = useState(null)
   const [err, setErr] = useState('')

@@ -2,13 +2,13 @@ import React, { useCallback, useEffect, useState } from 'react'
 import { api } from '../api'
 import { OowBadge, WindowBadge } from '../components/Badge'
 
-const surface_panel = true
 export default function Promote() {
   const [rows, setRows] = useState([])
   const [rid, setRid] = useState('')
   const [env, setEnv] = useState('预')
   const [preview, setPreview] = useState(null)
   const [receipt, setReceipt] = useState(null)
+  const [evidence, setEvidence] = useState(null)
   const [err, setErr] = useState('')
 
   const load = useCallback(async () => {
@@ -16,7 +16,6 @@ export default function Promote() {
     const active = all.filter((r) => ['已入闸', '晋升中'].includes(r.状态))
     setRows(active)
     setRid((cur) => cur || (active[0] ? String(active[0].编号) : ''))
-    setReceipt(null)
   }, [])
 
   useEffect(() => { load().catch((e) => setErr(e.message)) }, [load])
@@ -25,6 +24,8 @@ export default function Promote() {
   const replay = useCallback(async () => {
     setPreview(null)
     setErr('')
+    setReceipt(null)
+    setEvidence(null)
     if (!rid) return
     try {
       setPreview(await api(`/发版单/${rid}/放行预判?目标环境=${encodeURIComponent(env)}`))
@@ -34,13 +35,15 @@ export default function Promote() {
   useEffect(() => { replay() }, [replay])
 
   const go = async () => {
-    setErr(''); setReceipt(null)
+    setErr(''); setReceipt(null); setEvidence(null)
     try {
       const r = await api(`/发版单/${rid}/晋升`, {
         method: 'POST',
         body: JSON.stringify({ 目标环境: env }),
       })
       setReceipt(r)
+      // 回执与窗证同屏：成功回执必须能由窗灯/放行事件/对账桶/审计重放佐证
+      setEvidence(await api(`/发版单/${rid}/窗证`))
       await load()
     } catch (e) { setErr(e.message) }
   }
@@ -64,6 +67,11 @@ export default function Promote() {
         <div className={`receipt ${receipt.时段外 ? 'receipt-oow' : ''}`}>
           <strong>放行回执：</strong>{receipt.回执}
           {' '}<WindowBadge status={receipt.窗口状态} /> <OowBadge value={receipt.时段外} />
+          {evidence && (
+            evidence.一致
+              ? <span className="badge badge-in">窗证一致</span>
+              : <span className="badge badge-closed">窗证差额：{evidence.差额.join('；')}</span>
+          )}
         </div>
       )}
 

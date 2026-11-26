@@ -167,6 +167,8 @@ def run_migrations(conn) -> None:
             conn.execute(ddl)
     # 告警臂为全站唯一规则：旧的硬拒开关彻底移除，不得左右互跳
     conn.execute("DELETE FROM settings WHERE key='维护窗硬拒'")
+    # 假放行表面残留：假回执/假放行桶账键彻底移除，总览与对账只认真库态
+    conn.execute("DELETE FROM settings WHERE key IN ('surface_last', 'surface_ok')")
     conn.execute(
         """
         CREATE UNIQUE INDEX IF NOT EXISTS ux_promote_release_target

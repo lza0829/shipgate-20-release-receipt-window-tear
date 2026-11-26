@@ -47,7 +47,8 @@ def list_rollback_windows():
 def toggle_release(body: WindowToggle):
     if body.状态 not in ("窗开", "窗关"):
         raise HTTPException(400, "状态仅允许窗开或窗关")
-    with db() as conn:
+    # 排他写事务：关窗写口与放行写口同一把锁，交错时必分先后，不再拧出半截态
+    with db(write=True) as conn:
         env = env_by_code(conn, body.环境)
         row = conn.execute(
             "SELECT id FROM release_windows WHERE env_id=? ORDER BY id DESC LIMIT 1",
@@ -74,7 +75,7 @@ def toggle_release(body: WindowToggle):
 def toggle_rollback(body: WindowToggle):
     if body.状态 not in ("窗开", "窗关"):
         raise HTTPException(400, "状态仅允许窗开或窗关")
-    with db() as conn:
+    with db(write=True) as conn:
         env = env_by_code(conn, body.环境)
         row = conn.execute(
             "SELECT id FROM rollback_windows WHERE env_id=? ORDER BY id DESC LIMIT 1",

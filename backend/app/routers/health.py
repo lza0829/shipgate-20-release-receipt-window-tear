@@ -34,7 +34,7 @@ def list_instances():
 def set_health(instance_id: int, body: HealthIn):
     if body.健康 not in ("探针绿", "探针红"):
         raise HTTPException(400, "健康状态非法")
-    with db() as conn:
+    with db(write=True) as conn:
         row = conn.execute("SELECT * FROM instances WHERE id=?", (instance_id,)).fetchone()
         if not row:
             raise HTTPException(404, "实例不存在")
